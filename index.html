@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Family Voice</title>
+<style>
+:root{--bg:#eef4f2;--card:#fff;--ink:#12302b;--main:#0b6e5f;--mine:#cfeee3;--rec:#c62f45}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--ink);height:100dvh;display:flex;flex-direction:column}
+header{background:var(--main);color:#fff;padding:14px;display:flex;justify-content:space-between;align-items:center}
+h1{font-size:20px;margin:0}
+input,button{font:inherit;border-radius:10px;border:1px solid #9bb8b1;padding:12px}
+button{background:var(--card);color:var(--ink);cursor:pointer}
+#login{padding:20px;display:grid;gap:12px;max-width:420px;width:100%;margin:auto}
+#chat{display:none;flex:1;flex-direction:column;min-height:0}
+#list{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.msg{background:var(--card);padding:10px;border-radius:14px;width:min(320px,90%)}
+.msg.mine{background:var(--mine);align-self:flex-end}
+.msg small{display:flex;justify-content:space-between;margin-bottom:6px}
+.msg small button{padding:0 6px;border:0;background:none;color:var(--rec)}
+audio{width:100%}
+footer{padding:12px;background:var(--card);text-align:center}
+#rec{width:100%;padding:20px;font-size:20px;border:0;border-radius:40px;background:var(--main);color:#fff}
+#rec.on{background:var(--rec)}
+#review{display:none;gap:8px;grid-template-columns:1fr 1fr}
+#review audio{grid-column:1/3}
+#send{background:var(--main);color:#fff}
+#status{margin:8px 0 0;min-height:1.2em;font-size:14px}
+</style>
+</head>
+<body>
+<header><h1>Family Voice</h1><button id="out" hidden>Log out</button></header>
+
+<div id="login">
+  <input id="email" type="email" placeholder="Email" autocomplete="username">
+  <input id="pass" type="password" placeholder="Password" autocomplete="current-password">
+  <button id="in">Log in / لاگ اِن</button>
+  <p id="loginError"></p>
+</div>
+
+<main id="chat">
+  <div id="list"></div>
+  <footer>
+    <button id="rec">🎤 Record / ریکارڈ کریں</button>
+    <div id="review">
+      <audio id="preview" controls></audio>
+      <button id="discard">Delete / مٹائیں</button>
+      <button id="send">Send / بھیجیں</button>
+    </div>
+    <p id="status"></p>
+  </footer>
+</main>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+// ===== PASTE YOUR FIREBASE CONFIG HERE =====
+const firebaseConfig = {
+  apiKey: "AIzaSyBWyN8ENZw7OD7rY9di189Pf3HauPRaDPI",
+  authDomain: "family-voice-d2adf.firebaseapp.com",
+  databaseURL: "https://console.firebase.google.com/project/family-voice-d2adf/settings/general/web:MDllOWZjMjUtZTlkOC00MjU3LWJjYzQtZDk4OGZhOWU5OWU2",
+  projectId: "family-voice-d2adf",
+  appId: "1:723275887762:web:f4d531d45939b8b22a224b"
+};
+// ===========================================
+
+const MAX_SECONDS = 60;
+const $ = id => document.getElementById(id);
+firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const ref = firebase.database().ref("voice");
+let query, recorder, stream, timer, seconds = 0, draft = null;
+
+const status = text => $("status").textContent = text;
+
+$("in").onclick = () => {
+  $("loginError").textContent = "";
+  auth.signInWithEmailAndPassword($("email").value.trim(), $("pass").value)
+    .catch(() => $("loginError").textContent = "Login failed. Check email, password and internet.");
+};
+$("out").onclick = () => auth.signOut();
+
+auth.onAuthStateChanged(user => {
+  $("login").style.display = user ? "none" : "grid";
+  $("chat").style.display = user ? "flex" : "none";
+  $("out").hidden = !user;
+  if (query) query.off();
+  $("list").textContent = "";
+  if (!user) return;
+  query = ref.orderByKey().limitToLast(30);
+  query.on("child_added", showMessage, () => status("Access denied. Check database rules."));
+  query.on("child_removed", snap => document.getElementById("m" + snap.key)?.remove());
+});
+
+function showMessage(snap) {
+  const m = snap.val();
+  if (!String(m.audio).startsWith("data:audio/")) return;
+  const mine = m.uid === auth.currentUser.uid;
+  const box = document.createElement("div");
+  box.className = "msg" + (mine ? " mine" : "");
+  box.id = "m" + snap.key;
+
+  const head = document.createElement("small");
+  const info = document.createElement("span");
+  info.textContent = `${mine ? "You" : m.name} • ${new Date(m.time).toLocaleString()} • ${m.sec}s`;
+  head.append(info);
+  if (mine) {
+    const del = document.createElement("button");
+    del.textContent = "Delete";
+    del.onclick = () => confirm("Delete this message for both people?") &&
+      snap.ref.remove().catch(() => status("Could not delete."));
+    head.append(del);
+  }
+  const player = document.createElement("audio");
+  player.controls = true;
+  player.src = m.audio;
+  box.append(head, player);
+
+  const later = [...$("list").children].find(el => el.id > box.id);
+  $("list").insertBefore(box, later || null);
+  if (!later) $("list").scrollTop = $("list").scrollHeight;
+}
+
+$("rec").onclick = async () => {
+  if (recorder?.state === "recording") return recorder.stop();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    return status("Please allow the microphone.");
+  }
+  const chunks = [];
+  const type = ["audio/webm;codecs=opus", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
+  recorder = new MediaRecorder(stream, { mimeType: type, audioBitsPerSecond: 24000 });
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = () => {
+    clearInterval(timer);
+    stream.getTracks().forEach(t => t.stop());
+    const reader = new FileReader();
+    reader.onload = () => {
+      draft = { audio: reader.result, sec: Math.max(1, seconds) };
+      $("preview").src = draft.audio;
+      $("rec").style.display = "none";
+      $("review").style.display = "grid";
+      status("Listen, then send.");
+    };
+    reader.readAsDataURL(new Blob(chunks, { type: recorder.mimeType }));
+    $("rec").classList.remove("on");
+    $("rec").textContent = "🎤 Record / ریکارڈ کریں";
+  };
+  recorder.start();
+  seconds = 0;
+  $("rec").classList.add("on");
+  $("rec").textContent = "⏹ Stop / روکیں";
+  status("Recording… 0s");
+  timer = setInterval(() => {
+    status(`Recording… ${++seconds}s of ${MAX_SECONDS}s`);
+    if (seconds >= MAX_SECONDS) recorder.stop();
+  }, 1000);
+};
+
+function resetDraft() {
+  draft = null;
+  $("review").style.display = "none";
+  $("rec").style.display = "block";
+}
+$("discard").onclick = () => { resetDraft(); status(""); };
+
+$("send").onclick = async () => {
+  const user = auth.currentUser;
+  $("send").disabled = $("discard").disabled = true;
+  status("Sending… keep the app open.");
+  try {
+    await ref.push({
+      uid: user.uid,
+      name: user.email.split("@")[0],
+      audio: draft.audio,
+      sec: draft.sec,
+      time: firebase.database.ServerValue.TIMESTAMP
+    });
+    resetDraft();
+    status("Sent ✓");
+  } catch {
+    status("Not sent. Press Send to try again.");
+  }
+  $("send").disabled = $("discard").disabled = false;
+};
+</script>
+</body>
+</html>
