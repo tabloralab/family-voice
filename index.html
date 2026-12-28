@@ -217,7 +217,31 @@ function buttons(state) { // idle, incoming, busy
   $("hang").hidden = state === "idle";
   $("rec").disabled = state === "busy";
 }
+// Ringing tone (made by the browser, no sound file needed)
+let audioCtx, tones = [];
+document.addEventListener("click", () => {
+  audioCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+  audioCtx.resume();
+});
+function ring() {
+  navigator.vibrate?.(600);
+  if (audioCtx?.state !== "running") return;
+  const gain = audioCtx.createGain();
+  gain.gain.value = 0.25;
+  gain.connect(audioCtx.destination);
+  const now = audioCtx.currentTime;
+  tones = [0, 0.5].flatMap(start => [440, 480].map(freq => {
+    const o = audioCtx.createOscillator();
+    o.frequency.value = freq;
+    o.connect(gain);
+    o.start(now + start);
+    o.stop(now + start + 0.4);
+    return o;
+  }));
+}
 function stopRing() {
+  tones.forEach(o => o.stop());
+  tones = [];
   clearInterval(ringTimer);
   ringing = null;
   navigator.vibrate?.(0);
@@ -322,7 +346,8 @@ function onCall(snap) {
     ringing = c;
     buttons("incoming");
     callText("📞 " + c.name + " is calling…");
-    ringTimer = setInterval(() => navigator.vibrate?.(600), 1500);
+    ring();
+    ringTimer = setInterval(ring, 2000);
   } else if (ringing) cleanup("");
 }
 
