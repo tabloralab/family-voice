@@ -32,6 +32,12 @@ footer{padding:12px;background:var(--card);text-align:center}
 #callbar .go{background:var(--main);color:#fff}
 #callbar .stop{background:var(--rec);color:#fff}
 #callbar p{margin:4px 0}
+#videos{position:relative;height:60vh;background:#000;border-radius:14px;overflow:hidden;display:none}
+#remote{width:100%;height:100%;object-fit:contain}
+#local{position:absolute;right:8px;bottom:8px;width:28%;max-height:35%;border-radius:10px;object-fit:cover}
+#chat.video #videos{display:block}
+#chat.video #list,#chat.video footer{display:none}
+#callbar #tools button{min-width:0}
 </style>
 </head>
 <body>
@@ -48,9 +54,18 @@ footer{padding:12px;background:var(--card);text-align:center}
   <div id="callbar">
     <p id="callStatus"></p>
     <button id="call" class="go">📞 Call / کال کریں</button>
+    <button id="video" class="go">📹 Video / ویڈیو</button>
     <button id="answer" class="go" hidden>Answer / اٹھائیں</button>
     <button id="hang" class="stop" hidden>End / بند کریں</button>
-    <audio id="remote" autoplay></audio>
+    <div id="videos">
+      <video id="remote" autoplay playsinline></video>
+      <video id="local" autoplay playsinline muted></video>
+    </div>
+    <div id="tools" hidden>
+      <button id="mute">Mute</button>
+      <button id="cam">Camera off</button>
+      <button id="flip">Switch camera</button>
+    </div>
   </div>
   <div id="list"></div>
   <footer>
@@ -212,7 +227,7 @@ firebase.database().ref(".info/serverTimeOffset").on("value", s => offset = s.va
 const callText = t => $("callStatus").textContent = t;
 
 function buttons(state) { // idle, incoming, busy
-  $("call").hidden = state !== "idle";
+  $("call").hidden = $("video").hidden = state !== "idle";
   $("answer").hidden = state !== "incoming";
   $("hang").hidden = state === "idle";
   $("rec").disabled = state === "busy";
@@ -252,6 +267,11 @@ function cleanup(text) {
   pc?.close();
   mic?.getTracks().forEach(t => t.stop());
   pc = mic = myCall = null;
+  $("local").srcObject = null;
+  $("chat").classList.remove("video");
+  $("tools").hidden = true;
+  $("mute").textContent = "Mute";
+  $("cam").textContent = "Camera off";
   $("remote").srcObject = null;
   buttons("idle");
   callText(text || "");
@@ -261,15 +281,32 @@ async function hangUp(text) {
   cleanup(text || "Call ended.");
   await callRef.transaction(c => c && c.id !== id ? undefined : null).catch(() => {});
 }
-async function makePeer() {
+let face = "user";
+const camera = () => ({ facingMode: face, width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 20 } });
+async function limitVideo(peer) { // about 300 kbps: low to medium quality
+  const sender = peer.getSenders().find(x => x.track?.kind === "video");
+  if (!sender) return;
+  const p = sender.getParameters();
+  if (!p.encodings?.length) p.encodings = [{}];
+  p.encodings[0].maxBitrate = 300000;
+  await sender.setParameters(p).catch(() => {});
+}
+async function makePeer(video) {
   if (recorder?.state === "recording") recorder.stop();
-  mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+  mic = await navigator.mediaDevices.getUserMedia({ audio: true, video: video && camera() });
+  if (video) {
+    face = face || "user";
+    $("local").srcObject = mic;
+    $("chat").classList.add("video");
+  }
+  $("tools").hidden = false;
+  $("cam").hidden = $("flip").hidden = !video;
   const peer = new RTCPeerConnection(ICE);
   mic.getTracks().forEach(t => peer.addTrack(t, mic));
   peer.ontrack = e => { $("remote").srcObject = e.streams[0]; $("remote").play().catch(() => {}); };
   peer.onconnectionstatechange = () => {
     if (peer !== pc) return;
-    if (peer.connectionState === "connected") { clearTimeout(noAnswer); callText("🟢 Connected. Speak now."); }
+    if (peer.connectionState === "connected") { clearTimeout(noAnswer); limitVideo(peer); callText("🟢 Connected. Speak now."); }
     if (peer.connectionState === "disconnected") callText("Weak network, reconnecting…");
     if (peer.connectionState === "failed") hangUp("Could not connect. This network may need a TURN server.");
   };
@@ -284,29 +321,32 @@ function gathered(peer) {
   });
 }
 
-$("call").onclick = async () => {
+$("call").onclick = () => startCall(false);
+$("video").onclick = () => startCall(true);
+async function startCall(video) {
   buttons("busy");
   callText("Calling…");
   const id = myCall = callRef.push().key;
   try {
-    const peer = pc = await makePeer();
-    if (myCall !== id) return peer.close();
+    const peer = await makePeer(video);
+    if (myCall !== id) { mic?.getTracks().forEach(t => t.stop()); return peer.close(); }
+    pc = peer;
     await peer.setLocalDescription(await peer.createOffer());
     await gathered(peer);
     if (myCall !== id) return;
     const me = auth.currentUser;
     const result = await callRef.transaction(c => {
       if (c && (c.answer || Date.now() + offset - c.at < 60000)) return;
-      return { id, from: me.uid, name: me.email.split("@")[0], offer: peer.localDescription.sdp, at: firebase.database.ServerValue.TIMESTAMP };
+      return { id, video, from: me.uid, name: me.email.split("@")[0], offer: peer.localDescription.sdp, at: firebase.database.ServerValue.TIMESTAMP };
     });
     if (myCall !== id) return;
     if (!result.committed) return cleanup("Line is busy. Try again.");
     callRef.onDisconnect().remove();
     noAnswer = setTimeout(() => hangUp("No answer."), 45000);
   } catch {
-    hangUp("Call failed. Check microphone, internet and database rules.");
+    hangUp("Call failed. Check microphone, camera, internet and database rules.");
   }
-};
+}
 
 $("answer").onclick = async () => {
   const c = ringing;
@@ -316,8 +356,9 @@ $("answer").onclick = async () => {
   callText("Connecting…");
   myCall = c.id;
   try {
-    const peer = pc = await makePeer();
-    if (myCall !== c.id) return peer.close();
+    const peer = await makePeer(!!c.video);
+    if (myCall !== c.id) { mic?.getTracks().forEach(t => t.stop()); return peer.close(); }
+    pc = peer;
     await peer.setRemoteDescription({ type: "offer", sdp: c.offer });
     await peer.setLocalDescription(await peer.createAnswer());
     await gathered(peer);
@@ -330,6 +371,47 @@ $("answer").onclick = async () => {
   }
 };
 $("hang").onclick = () => hangUp();
+$("mute").onclick = () => {
+  const t = mic?.getAudioTracks()[0];
+  if (!t) return;
+  t.enabled = !t.enabled;
+  $("mute").textContent = t.enabled ? "Mute" : "Unmute";
+};
+$("cam").onclick = () => {
+  const t = mic?.getVideoTracks()[0];
+  if (!t) return;
+  t.enabled = !t.enabled;
+  $("cam").textContent = t.enabled ? "Camera off" : "Camera on";
+};
+$("flip").onclick = async () => {
+  const stream = mic, peer = pc;
+  const sender = peer?.getSenders().find(x => x.track?.kind === "video");
+  if (!sender) return;
+  $("flip").disabled = true;
+  const old = sender.track, on = old.enabled;
+  old.stop(); // many Android phones cannot open two cameras together
+  stream.removeTrack(old);
+  face = face === "user" ? "environment" : "user";
+  try {
+    let fresh;
+    try {
+      fresh = await navigator.mediaDevices.getUserMedia({ video: camera() });
+    } catch {
+      face = face === "user" ? "environment" : "user";
+      fresh = await navigator.mediaDevices.getUserMedia({ video: camera() });
+    }
+    const t = fresh.getVideoTracks()[0];
+    if (pc !== peer) return t.stop();
+    t.enabled = on;
+    stream.addTrack(t);
+    await sender.replaceTrack(t);
+    $("local").srcObject = stream;
+  } catch {
+    callText("Could not open the camera.");
+  } finally {
+    $("flip").disabled = false;
+  }
+};
 
 function onCall(snap) {
   const c = snap.val(), me = auth.currentUser.uid;
@@ -345,7 +427,7 @@ function onCall(snap) {
     stopRing();
     ringing = c;
     buttons("incoming");
-    callText("📞 " + c.name + " is calling…");
+    callText((c.video ? "📹 Video call: " : "📞 Voice call: ") + c.name);
     ring();
     ringTimer = setInterval(ring, 2000);
   } else if (ringing) cleanup("");
